@@ -33,6 +33,7 @@ directory
 #ifndef INTEGRATOR_INCLUDED
 #define INTEGRATOR_INCLUDED
 
+#include <array>
 #include <memory>
 #include <cmath>
 #include <functional>
@@ -68,6 +69,22 @@ public:
   }
 };
 
+// MDevolve's displaced-force coefficients for cv*V + cg*[V,[T,V]] (see the
+// MDevolve section below). approximateFGcoeff is Yin and Mawhinney (2012):
+// x -> x + tg*F(x), kick tf*F there, restore x. approximateFGcoeff2 uses two
+// such displacements to cancel the next order of the Taylor expansion.
+inline std::pair<double, double> approximateFGcoeff(double cv, double cg)
+{ return {cv, 2.0*cg/cv}; }
+
+inline std::pair<std::array<double, 2>, std::array<double, 2>> approximateFGcoeff2(
+  double cv,
+  double cg,
+  double b = 0.2
+) {
+  const double h = 2.0*cg/cv, a = (b*b+1.0)/(2.0*b);
+  return {{cv*(1.0+a)/2.0, cv*(1.0-a)/2.0}, {h*(1.0+b)/(1.0+a), h*(1.0-b)/(1.0-a)}};
+}
+
 /*! @brief Class for Molecular Dynamics management */
 template <class FieldImplementation_, class SmearingPolicy, class RepresentationPolicy>
 class Integrator {
@@ -95,6 +112,11 @@ public:
 
   ActionSet<Field,RepresentationPolicy> LevelForces;
   
+  // Displaced-force approximation to the force gradient: 1 selects
+  // approximateFGcoeff, 2 selects approximateFGcoeff2 with approximateFGb.
+  int approximateFGorder = 1;
+  double approximateFGb = 0.2;
+  
   //Get a pointer to a shared static instance of the "do-nothing" momentum filter to serve as a default
   static MomentumFilterBase<MomentaField> const* getDefaultMomFilter(){ 
     static MomentumFilterNone<MomentaField> filter;
@@ -119,9 +141,21 @@ public:
     force = Zero();
     update_P(force, U, level, 1.0);
     if (b != 0) {
-      shifted = U;
-      update_U(force, shifted, 2*c/b);
-      update_P(shifted, level, b);
+      // Each displacement kicks by tf at the links moved by tg; the tf sum to b.
+      std::vector<std::pair<double, double>> kicks;
+      if (approximateFGorder == 2) {
+        const auto [tf, tg] = approximateFGcoeff2(b, c, approximateFGb);
+        kicks = {{tf[0], tg[0]}, {tf[1], tg[1]}};
+      } else {
+        GRID_ASSERT(approximateFGorder == 1);
+        const auto [tf, tg] = approximateFGcoeff(b, c);
+        kicks = {{tf, tg}};
+      }
+      for (const auto& [tf, tg] : kicks) {
+        shifted = U;
+        update_U(force, shifted, tg);
+        update_P(shifted, level, tf);
+      }
     } else {
       // Cancellation can leave a pure gradient. The centered force difference
       // gives 2c*DF.F + O(h^5), with c=O(h^3) and delta=O(h).
@@ -652,7 +686,7 @@ struct Stage { IntegratorScheme* integrator; double coefficient; };
 
 struct IntegratorScheme {
   Updater* updater = nullptr;
-  unsigned component = 0, power = 1, steps = 1;
+  unsigned component = 0, power = 1, steps = 1, order = 0; // order: MDevolve's, for CreutzGocksch
   std::vector<Updater*> needs;
   std::vector<Stage> stages;
   std::size_t cursor = 0;
@@ -664,7 +698,8 @@ struct IntegratorScheme {
     unsigned time_power = 1
   ): updater(&u), component(slot), power(time_power), needs(dependencies) { }
 
-  IntegratorScheme(std::vector<Stage> sequence, unsigned n = 1): steps(n), stages(std::move(sequence)) { }
+  IntegratorScheme(std::vector<Stage> sequence, unsigned n = 1, unsigned q = 0):
+    steps(n), order(q), stages(std::move(sequence)) { }
 
   Stage evolve(double t, IntegratorScheme* shared = nullptr) {
     if (this == shared) { if (cursor++ == 0) return {this,t}; } 
@@ -762,14 +797,14 @@ constexpr double force_gradient_lambda = 1.0/6;
 constexpr double force_gradient_chi = 1.0/72;
 
 inline IntegratorScheme leapfrog(IntegratorScheme& A, IntegratorScheme& B, unsigned steps = 1) 
-{ return IntegratorScheme({{&A, 0.5}, {&B, 1.0}, {&A, 0.5}}, steps); }
+{ return IntegratorScheme({{&A, 0.5}, {&B, 1.0}, {&A, 0.5}}, steps, 2); }
 
 inline IntegratorScheme omelyan2(
   IntegratorScheme& A, 
   IntegratorScheme& B, 
   unsigned steps = 1,
   double lambda = omelyan2_lambda) 
-{ return IntegratorScheme({{&A, lambda}, {&B, 0.5}, {&A, 1-2*lambda}, {&B, 0.5}, {&A, lambda}}, steps); }
+{ return IntegratorScheme({{&A, lambda}, {&B, 0.5}, {&A, 1-2*lambda}, {&B, 0.5}, {&A, lambda}}, steps, 2); }
 
 inline IntegratorScheme force_gradient4(
   IntegratorScheme& T, 
@@ -785,14 +820,536 @@ inline IntegratorScheme force_gradient4(
       {&G, force_gradient_chi},
       {&T, 0.5}, 
       {&V, force_gradient_lambda}
-    }, 
-    steps
+    },
+    steps,
+    4
   );
 }
 
 inline IntegratorScheme triple_jump(IntegratorScheme& S, unsigned order, unsigned steps = 1) {
   const double a = 1 / (2 - std::pow(2.0, 1.0/(order+1)));
-  return IntegratorScheme({{&S,a}, {&S,1-2*a}, {&S,a}}, steps);
+  return IntegratorScheme({{&S,a}, {&S,1-2*a}, {&S,a}}, steps, order+2);
+}
+
+// Ports of MDevolve's formula factories under QEX's names (mkOmelyan2MN is
+// Omelyan2MN). Coefficients and stage orders are MDevolve's. Gradient versions
+// take G, the force gradient of V (MDevolve's V.forceGradient). mkLeapFrog is
+// leapfrog above, because LeapFrog already names a Grid integrator class.
+
+inline IntegratorScheme Omelyan2MN(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  unsigned steps = 1,
+  double lambda = 0.1931833275037836
+) {
+  // Omelyan et. al. (2003), equation (31)
+  return IntegratorScheme({{&T, lambda}, {&V, 0.5}, {&T, 1.0-2*lambda}, {&V, 0.5}, {&T, lambda}}, steps, 2);
+}
+
+inline IntegratorScheme SW92(IntegratorScheme& T, IntegratorScheme& V, unsigned steps = 1)
+{ return Omelyan2MN(T, V, steps, 1.0/6.0); } // Sexton & Weingarten (1992), TVTVT
+
+inline IntegratorScheme Omelyan4MN4FP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  unsigned steps = 1,
+  double rho = 0.1786178958448091,
+  double theta = -0.06626458266981843,
+  double lambda = 0.7123418310626056
+) {
+  // 4th order minimum norm, 4 force evaluation, position version.
+  // Omelyan et. al. (2003), equation (58) and (62)
+  return IntegratorScheme({
+    {&T, rho}, {&V, lambda}, {&T, theta}, {&V, 0.5-lambda}, {&T, 1.0-2*(theta+rho)},
+    {&V, 0.5-lambda}, {&T, theta}, {&V, lambda}, {&T, rho}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5FV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  unsigned steps = 1,
+  double rho = 0.2539785108410595,
+  double theta = -0.03230286765269967,
+  double vartheta = 0.08398315262876693,
+  double lambda = 0.6822365335719091
+) {
+  // 4th order minimum norm, 5 force evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (63) and (71)
+  return IntegratorScheme({
+    {&V, vartheta}, {&T, rho}, {&V, lambda}, {&T, theta}, {&V, 0.5-(lambda+vartheta)},
+    {&T, 1.0-2*(theta+rho)},
+    {&V, 0.5-(lambda+vartheta)}, {&T, theta}, {&V, lambda}, {&T, rho}, {&V, vartheta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5FP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  unsigned steps = 1,
+  double rho = 0.2750081212332419,
+  double theta = -0.1347950099106792,
+  double vartheta = -0.08442961950707149,
+  double lambda = 0.3549000571574260
+) {
+  // 4th order minimum norm, 5 force evaluation, position version.
+  // Omelyan et. al. (2003), equation (72) and (80)
+  return IntegratorScheme({
+    {&T, rho}, {&V, vartheta}, {&T, theta}, {&V, lambda}, {&T, 0.5-(theta+rho)},
+    {&V, 1.0-2.0*(lambda+vartheta)},
+    {&T, 0.5-(theta+rho)}, {&V, lambda}, {&T, theta}, {&V, vartheta}, {&T, rho}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan6MN7FV(IntegratorScheme& T, IntegratorScheme& V, unsigned steps = 1) {
+  // 6th order minimum norm, 7 force evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (83)
+  const double a[] = {0.2465881872786138, 0.6047073875057809, -0.4009869039788007, 0.09938265838881204};
+  const double b[] = {0.08333333333333333, 0.3977675859548440, -0.03933369314462574, 0.05823277385644840};
+  std::vector<Stage> stages;
+  for (int i = 0; i < 4; ++i) { stages.push_back({&V, b[i]}); stages.push_back({&T, a[i]}); }
+  stages.push_back({&V, b[3]});
+  for (int i = 2; i >= 0; --i) { stages.push_back({&T, a[i]}); stages.push_back({&V, b[i]}); }
+  return IntegratorScheme(stages, steps, 6);
+}
+
+inline IntegratorScheme Omelyan4MN2F2GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double xi = -17.0/18000.0
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 2 force evaluation, 2 gradient evaluation, velocity version.
+  // Omelyan et. al. (2002), equation (30) and (35). Omelyan et. al. (2003), equation (28).
+  const double lambda = 1.0/6.0, chi = 1.0/12.0 - 2.0*xi - 0.5*lambda*(1.0-lambda);
+  return IntegratorScheme({
+    {&V, lambda}, {&G, xi}, {&T, 0.5}, {&V, 1.0-2.0*lambda}, {&G, chi}, {&T, 0.5}, {&G, xi}, {&V, lambda}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN2F1GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 2 force evaluation, 1 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (29). Omelyan4MN2F2GV with 1 gradient evaluation.
+  const double lambda = 1.0/6.0, chi = 1.0/12.0 - 0.5*lambda*(1.0-lambda);
+  return IntegratorScheme({
+    {&V, lambda}, {&T, 0.5}, {&V, 1.0-2.0*lambda}, {&G, chi}, {&T, 0.5}, {&V, lambda}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F3GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double lambda = 0.2825633404177051,
+  double chi = 0.003035236056708454
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 3 gradient evaluation, position version.
+  // Omelyan et. al. (2003), equation (40), (41), and (42).
+  const double theta = 0.5 - 1.0 / std::sqrt(24.0 * lambda);
+  const double xi = (1.0 - 12.0*chi - std::sqrt(6.0 * lambda) * (1.0 - lambda)) / 24.0;
+  return IntegratorScheme({
+    {&T, theta}, {&V, lambda}, {&G, xi}, {&T, 0.5-theta},
+    {&V, 1.0-2.0*lambda}, {&G, chi},
+    {&T, 0.5-theta}, {&G, xi}, {&V, lambda}, {&T, theta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F2GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double lambda = 0.3152315246820299
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 2 gradient evaluation, position version.
+  // Omelyan et. al. (2003), equation (43).
+  const double theta = 0.5 - 1.0 / std::sqrt(24.0 * lambda);
+  const double xi = (1.0 - std::sqrt(6.0 * lambda) * (1.0 - lambda)) / 24.0;
+  return IntegratorScheme({
+    {&T, theta}, {&V, lambda}, {&G, xi}, {&T, 0.5-theta},
+    {&V, 1.0-2.0*lambda},
+    {&T, 0.5-theta}, {&G, xi}, {&V, lambda}, {&T, theta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F1GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double lambda = 0.2470939580390842
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 1 gradient evaluation, position version.
+  // Omelyan et. al. (2002), equation (38), (40), and (42). Omelyan et. al. (2003), equation (44)
+  const double theta = 0.5 - 1.0 / std::sqrt(24.0 * lambda);
+  const double chi = (1.0 - std::sqrt(6.0 * lambda) * (1.0 - lambda)) / 12.0;
+  return IntegratorScheme({
+    {&T, theta}, {&V, lambda}, {&T, 0.5-theta},
+    {&V, 1.0-2.0*lambda}, {&G, chi},
+    {&T, 0.5-theta}, {&V, lambda}, {&T, theta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F3GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double theta = 0.2728983001988755,
+  double chi = 0.002960781208329478
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 3 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (34), (35), and (36).
+  const double lambda = (6.0 + 1.0 / (theta*(theta-1.0))) / 12.0, t1 = theta-1.0;
+  const double xi = - (6.0 + 288.0*chi - 1.0 / (theta*t1*t1)) / 288.0;
+  return IntegratorScheme({
+    {&V, lambda}, {&G, xi}, {&T, theta}, {&V, 0.5-lambda}, {&G, chi},
+    {&T, 1-2.0*theta},
+    {&G, chi}, {&V, 0.5-lambda}, {&T, theta}, {&G, xi}, {&V, lambda}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F2GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double theta = 0.2813980611667719
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 2 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (37)
+  const double lambda = (6.0 + 1.0 / (theta*(theta-1.0))) / 12.0, t1 = theta-1.0;
+  const double chi = (1.0 - 6.0*theta*(1.0-theta*(2.0-theta)))/(288.0*t1*t1*theta);
+  return IntegratorScheme({
+    {&V, lambda}, {&T, theta}, {&V, 0.5-lambda}, {&G, chi},
+    {&T, 1-2.0*theta},
+    {&G, chi}, {&V, 0.5-lambda}, {&T, theta}, {&V, lambda}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN3F1GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1,
+  double theta = 0.2409202729169543
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 3 force evaluation, 1 gradient evaluation, velocity version.
+  // Omelyan et. al. (2002), equation (39) and (44). Omelyan et. al. (2003), equation (38)
+  return Omelyan4MN3F3GV(T, V, G, steps, theta, 0);
+}
+
+inline IntegratorScheme Omelyan4MN4F2GVG(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 4 force evaluation, 1 gradient evaluation, velocity (gradient) version.
+  // Omelyan et. al. (2003), equation (48) and (53).
+  const double theta = 0.1921125277429464, vartheta = 0.05851872613455621, lambda = 0.2852162240687091;
+  const double chi = 0.002427475259663050, mu = 0.0004339598806816256;
+  return IntegratorScheme({
+    {&V, vartheta}, {&G, mu}, {&T, theta}, {&V, lambda},
+    {&T, 0.5-theta},
+    {&V, 1.0-2.0*(lambda+vartheta)}, {&G, chi},
+    {&T, 0.5-theta},
+    {&V, lambda}, {&T, theta}, {&G, mu}, {&V, vartheta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN4F2GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 4 force evaluation, 1 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (48) and (54). Cf. Omelyan4MN4F2GVG
+  const double theta = 0.2189286596427438, vartheta = 0.06840805970727767, lambda = 0.3109406355938166;
+  const double xi = 0.001602503681334363;
+  return IntegratorScheme({
+    {&V, vartheta}, {&T, theta}, {&V, lambda}, {&G, xi},
+    {&T, 0.5-theta},
+    {&V, 1.0-2.0*(lambda+vartheta)},
+    {&T, 0.5-theta},
+    {&G, xi}, {&V, lambda}, {&T, theta}, {&V, vartheta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5F2GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 5 force evaluation, 2 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (63) and (68)
+  const double rho = 0.2029270564692829, theta = 0.1926052063353027, vartheta = 0.06668876199434440;
+  const double lambda = 0.2620356629687677, xi = 0.001042387551227681;
+  return IntegratorScheme({
+    {&V, vartheta}, {&T, rho}, {&V, lambda}, {&G, xi},
+    {&T, theta}, {&V, 0.5-(lambda+vartheta)},
+    {&T, 1.0-2*(theta+rho)},
+    {&V, 0.5-(lambda+vartheta)}, {&T, theta},
+    {&G, xi}, {&V, lambda}, {&T, rho}, {&V, vartheta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5F1GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 5 force evaluation, 1 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (63) and (70)
+  const double rho = 0.2797644436188271, theta = -0.001180329820696323, vartheta = 0.08010998355755116;
+  const double lambda = -2.0220148671481104, mu = 0.0003098750751031143;
+  return IntegratorScheme({
+    {&V, vartheta}, {&G, mu}, {&T, rho}, {&V, lambda},
+    {&T, theta}, {&V, 0.5-(lambda+vartheta)},
+    {&T, 1.0-2*(theta+rho)},
+    {&V, 0.5-(lambda+vartheta)}, {&T, theta},
+    {&V, lambda}, {&T, rho}, {&G, mu}, {&V, vartheta}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5F2GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 5 force evaluation, 2 gradient evaluation, position version.
+  // Omelyan et. al. (2003), equation (72) and (78)
+  const double rho = 0.06419108866816235, theta = 0.1919807940455741, vartheta = 0.1518179640276466;
+  const double lambda = 0.2158369476787619, xi = 0.0009628905212024874;
+  return IntegratorScheme({
+    {&T, rho}, {&V, vartheta}, {&T, theta}, {&V, lambda}, {&G, xi},
+    {&T, 0.5-(theta+rho)},
+    {&V, 1.0-2.0*(lambda+vartheta)},
+    {&T, 0.5-(theta+rho)},
+    {&G, xi}, {&V, lambda}, {&T, theta}, {&V, vartheta}, {&T, rho}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan4MN5F1GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 4.
+  // Minimum norm, 5 force evaluation, 1 gradient evaluation, position version.
+  // Omelyan et. al. (2003), equation (72) and (79)
+  const double rho = 0.1255768596433302, theta = -0.002407093745014925, vartheta = -0.8938074259467744;
+  const double lambda = 1.1758501877269955, chi = 0.002952744354631969;
+  return IntegratorScheme({
+    {&T, rho}, {&V, vartheta}, {&T, theta}, {&V, lambda},
+    {&T, 0.5-(theta+rho)},
+    {&V, 1.0-2.0*(lambda+vartheta)}, {&G, chi},
+    {&T, 0.5-(theta+rho)},
+    {&V, lambda}, {&T, theta}, {&V, vartheta}, {&T, rho}
+  }, steps, 4);
+}
+
+inline IntegratorScheme Omelyan6MN5F5GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 6.
+  // Minimum norm, 5 force evaluation, 5 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (63) and (64)
+  const double rho = 0.5309910490348568, theta = -0.2573883543804353, vartheta = 0.08281492492827128;
+  const double lambda = 0.008354543940755644, xi = -0.0002401600937577623;
+  const double chi = 0.004267631995107088, mu = -0.0001633190022736910;
+  return IntegratorScheme({
+    {&V, vartheta}, {&G, mu}, {&T, rho}, {&V, lambda}, {&G, xi},
+    {&T, theta}, {&V, 0.5-(lambda+vartheta)}, {&G, chi},
+    {&T, 1.0-2*(theta+rho)},
+    {&G, chi}, {&V, 0.5-(lambda+vartheta)}, {&T, theta},
+    {&G, xi}, {&V, lambda}, {&T, rho}, {&G, mu}, {&V, vartheta}
+  }, steps, 6);
+}
+
+inline IntegratorScheme Omelyan6MN5F4GV(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 6.
+  // Minimum norm, 5 force evaluation, 4 gradient evaluation, velocity version.
+  // Omelyan et. al. (2003), equation (63) and (64)
+  const double s = std::sqrt(5.0), t = std::sqrt(50.0+22.0*s);
+  const double rho = (1.0 + 1.0/s)/2.0, theta = -1.0/s, vartheta = 1.0/12.0, lambda = 5.0/12.0 - t/24.0;
+  const double xi = (15.0+5.0*s)/1152.0 - t*(1.0/2880.0 + s/1152.0);
+  const double chi = -(11.0+5.0*s)/1152.0 + t*(1.0/2880.0 + s/1152.0);
+  return IntegratorScheme({
+    {&V, vartheta}, {&T, rho}, {&V, lambda}, {&G, xi},
+    {&T, theta}, {&V, 0.5-(lambda+vartheta)}, {&G, chi},
+    {&T, 1.0-2*(theta+rho)},
+    {&G, chi}, {&V, 0.5-(lambda+vartheta)}, {&T, theta},
+    {&G, xi}, {&V, lambda}, {&T, rho}, {&V, vartheta}
+  }, steps, 6);
+}
+
+inline IntegratorScheme Omelyan6MN5F5GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 6.
+  // Omelyan et. al. (2003), equation (72) and (73).
+  const double rho = 0.1098059301577147, theta = 0.4828099940251012, vartheta = 0.2693816517677854;
+  const double lambda = 0.07611936345860829, xi = -0.001803378129376054;
+  const double chi = 0.01083650107661986, mu = 0.001011249349033012;
+  return IntegratorScheme({
+    {&T, rho}, {&V, vartheta}, {&G, mu}, {&T, theta}, {&V, lambda}, {&G, xi},
+    {&T, 0.5-(theta+rho)},
+    {&V, 1.0-2.0*(lambda+vartheta)}, {&G, chi},
+    {&T, 0.5-(theta+rho)},
+    {&G, xi}, {&V, lambda}, {&T, theta}, {&G, mu}, {&V, vartheta}, {&T, rho}
+  }, steps, 6);
+}
+
+inline IntegratorScheme Omelyan6MN5F3GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 6.
+  // Omelyan et. al. (2002), equation (50) and (51). Omelyan et. al. (2003), equation (72) and (76).
+  const double rho = 0.1097059723948682, theta = 0.4140632267310831, vartheta = 0.2693315848935301;
+  const double lambda = 1.1319803486515564, chi = -0.01324638643416052, mu = 0.0008642161339706166;
+  return IntegratorScheme({
+    {&T, rho}, {&V, vartheta}, {&G, mu}, {&T, theta}, {&V, lambda}, {&T, 0.5-(theta+rho)},
+    {&V, 1.0-2.0*(lambda+vartheta)}, {&G, chi},
+    {&T, 0.5-(theta+rho)}, {&V, lambda}, {&T, theta}, {&G, mu}, {&V, vartheta}, {&T, rho}
+  }, steps, 6);
+}
+
+inline IntegratorScheme Omelyan8S11F11GP(
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps = 1
+) {
+  // Force Gradient Integrator of order 8, Omelyan et. al. (2002), equation (53)
+  const double a[] = { 4.1009674738801111928784693005080E-1, -3.4123345756052780489101697378499E-1,
+                       2.5644714021068150492361761631743E-1,  2.7765273975812438394100476242641E-1,
+                      -5.6926266869753773902939657321159E-1,  4.6629949890124853576794423820194E-1};
+  const double b[] = { 4.8249309817414952912695842664785E-3,  1.7492394861090375603419001374207E-1,
+                       2.9304366370957066164364546204288E-1,  4.7448940168459770284238136482511E-2,
+                      -1.5299863411743974499219652320477E-3, -3.7422994259002571606842462603791E-2};
+  const double c[] = { 1.4743936907797528364717244760736E-4,  2.3288450531932545357194967600155E-4,
+                       6.1648659635535962497705619884752E-3, -1.2307516860831240716732016960034E-2,
+                      -7.3296648559126385387017161643798E-5,  1.5295860994523744731993293847001E-2};
+  std::vector<Stage> stages;
+  for (int i = 0; i <= 5; ++i)
+  { stages.push_back({&T, a[i]}); stages.push_back({&V, b[i]}); stages.push_back({&G, c[i]}); }
+  stages.push_back({&T, a[5]});
+  for (int i = 4; i >= 0; --i)
+  { stages.push_back({&G, c[i]}); stages.push_back({&V, b[i]}); stages.push_back({&T, a[i]}); }
+  return IntegratorScheme(stages, steps, 8);
+}
+
+inline IntegratorScheme CreutzGocksch(IntegratorScheme& S, unsigned steps = 1) {
+  // A Triplet concatenation that construct an integrator of order K + 2,
+  // from any self-adjoint integrotor of order K. Creutz and Gocksch, (1989)
+  GRID_ASSERT(S.order > 0);
+  const unsigned k = S.order;
+  const double dk = 1.0 / (2.0 - std::pow(2.0, (1.0/double(k+1))));
+  return IntegratorScheme({{&S, dk}, {&S, 1.0-2.0*dk}, {&S, dk}}, steps, k+2);
+}
+
+// Omelyan's symmetric compositions, S at d[0],...,d[n-1],...,d[0]. With
+// middle, d[n] = 1 - 2*sum(d) is appended first.
+inline IntegratorScheme OmelyanCK(
+  IntegratorScheme& S,
+  std::vector<double> d,
+  bool middle,
+  unsigned steps,
+  unsigned order
+) {
+  if (middle) { double sum = 0; for (double x : d) sum += x; d.push_back(1.0-2.0*sum); }
+  std::vector<Stage> stages;
+  for (double x : d) stages.push_back({&S, x});
+  for (int i = int(d.size())-2; i >= 0; --i) stages.push_back({&S, d[i]});
+  return IntegratorScheme(stages, steps, order);
+}
+
+inline IntegratorScheme Omelyan8CK4P4(IntegratorScheme& S4, unsigned steps = 1) {
+  // Omelyan 8th order composition scheme (Q = 8), using a 4th order integrator (K = 4), `S4`,
+  // with 7 evaluations of the integrator (2P-1, for P = 4). Omelyan et. al. (2002), equation (61)
+  return OmelyanCK(S4, {0.8461211474696757, 0.1580128458008567, -1.090206660543938, 1.172145334546811}, false, steps, 8);
+}
+
+inline IntegratorScheme Omelyan10CK4P7(IntegratorScheme& S4, unsigned steps = 1) {
+  // Omelyan 10th order composition scheme (Q = 10), using a 4th order integrator (K = 4), `S4`,
+  // with 13 evaluations of the integrator (2P-1, for P = 7). Omelyan et. al. (2002), equation (62)
+  return OmelyanCK(S4, {
+    0.80523995769578082326628169802782, -0.49193105914623101022388138864143,
+    0.35449258654398460535529269988483, -0.69573922271140223803036463461997,
+    0.39959538030329256359349977087819,  0.54979568601438452794128031563760
+  }, true, steps, 10);
+}
+
+inline IntegratorScheme Omelyan12CK4P12(IntegratorScheme& S4, unsigned steps = 1) {
+  // Omelyan 12th order composition scheme (Q = 12), using a 4th order integrator (K = 4), `S4`,
+  // with 23 evaluations of the integrator (2P-1, for P = 12). Omelyan et. al. (2002), equation (62)
+  return OmelyanCK(S4, {
+    0.17385016093097855436061712858303,  0.53377479890712207949282653990842,
+    0.12130138614668307673802291966495,  0.29650747033807195273440032505629,
+   -0.59965999857335454018482312008233,  0.09043581286204437145871130429094,
+   -0.43979146257635806886778748138962, -0.30251552922346495057010240779104,
+    0.59895872989247982114545906953712,  0.31236416538275576151816280776696,
+   -0.59081230769647833184090443445303
+  }, true, steps, 12);
+}
+
+inline IntegratorScheme Omelyan10CK6P4(IntegratorScheme& S6, unsigned steps = 1) {
+  // Omelyan 10th order composition scheme (Q = 10), using a 6th order integrator (K = 6), `S6`,
+  // with 7 evaluations of the integrator (2P-1, for P = 4). Omelyan et. al. (2002), equation (68)
+  return OmelyanCK(S6, {
+    0.88480139304442862590773863625720, 0.11922404430206648052593264029266,
+   -1.0677277516805770678518370004925
+  }, true, steps, 10);
+}
+
+inline IntegratorScheme Omelyan12CK6P7(IntegratorScheme& S6, unsigned steps = 1) {
+  // Omelyan 12th order composition scheme (Q = 12), using a 6th order integrator (K = 6), `S6`,
+  // with 13 evaluations of the integrator (2P-1, for P = 7). Omelyan et. al. (2002), equation (70)
+  return OmelyanCK(S6, {
+    0.64725339206305240605385248392083,  0.44631941526959576960102601257986,
+   -0.66447133641046221008529452937721, -0.58260619571844248816548809046510,
+    0.64081619589013117205634311707157,  0.31805596598883340430918587031701
+  }, true, steps, 12);
 }
 
 /**

@@ -33,6 +33,7 @@ directory
 #include <streambuf>
 #include <limits>
 #include <fstream>
+#include <sstream>
 #include <cstring>
 
 using namespace Grid;
@@ -752,6 +753,69 @@ public:
 #endif
 
 //
+// QEX integrators
+//
+
+// Pass QEX's optional integrator parameters positionally; defaults fill the rest.
+template <size_t max, class Make>
+IntegratorScheme qexParameters(const std::string& spec, const std::vector<double>& p, Make make) {
+  require(p.size() <= max, "Too many parameters for integrator: " + spec);
+  if constexpr (max >= 4) { if (p.size() == 4) { return make(p[0], p[1], p[2], p[3]); } }
+  if constexpr (max >= 3) { if (p.size() == 3) { return make(p[0], p[1], p[2]); } }
+  if constexpr (max >= 2) { if (p.size() == 2) { return make(p[0], p[1]); } }
+  if constexpr (max >= 1) { if (p.size() == 1) { return make(p[0]); } }
+  return make();
+}
+
+// QEX's integrator strings (src/algorithms/integrator.nim), name[,parameters],
+// built from Grid's ports of MDevolve. T is the level's inner integrator, V its
+// force, and G the force gradient of V (approximateFGcoeff, as in QEX).
+IntegratorScheme qexIntegrator(
+  const std::string& spec,
+  IntegratorScheme& T,
+  IntegratorScheme& V,
+  IntegratorScheme& G,
+  unsigned steps
+) {
+  std::vector<std::string> words;
+  std::stringstream stream(spec);
+  for (std::string word; std::getline(stream, word, ',');) { words.push_back(word); }
+  require(!words.empty(), "Empty integrator");
+
+  std::vector<double> p;
+  for (size_t i = 1; i < words.size(); ++i) { p.push_back(std::stod(words[i])); }
+
+  const auto& name = words[0];
+  if (name == "2MN")
+  { return qexParameters<1>(spec, p, [&](auto... a) { return Omelyan2MN(T, V, steps, a...); }); }
+  if (name == "4MN5FP")
+  { return qexParameters<4>(spec, p, [&](auto... a) { return Omelyan4MN5FP(T, V, steps, a...); }); }
+  if (name == "4MN5FV")
+  { return qexParameters<4>(spec, p, [&](auto... a) { return Omelyan4MN5FV(T, V, steps, a...); }); }
+  if (name == "6MN7FV")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan6MN7FV(T, V, steps, a...); }); }
+  if (name == "4MN3F1GP")
+  { return qexParameters<1>(spec, p, [&](auto... a) { return Omelyan4MN3F1GP(T, V, G, steps, a...); }); }
+  if (name == "4MN2F1GV")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN2F1GV(T, V, G, steps, a...); }); }
+  if (name == "4MN4F2GVG")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN4F2GVG(T, V, G, steps, a...); }); }
+  if (name == "4MN4F2GV")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN4F2GV(T, V, G, steps, a...); }); }
+  if (name == "4MN5F1GV")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN5F1GV(T, V, G, steps, a...); }); }
+  if (name == "4MN5F1GP")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN5F1GP(T, V, G, steps, a...); }); }
+  if (name == "4MN5F2GV")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN5F2GV(T, V, G, steps, a...); }); }
+  if (name == "4MN5F2GP")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan4MN5F2GP(T, V, G, steps, a...); }); }
+  if (name == "6MN5F3GP")
+  { return qexParameters<0>(spec, p, [&](auto... a) { return Omelyan6MN5F3GP(T, V, G, steps, a...); }); }
+  throw std::runtime_error("Cannot parse integrator: '" + spec + "'");
+}
+
+//
 // QEX input class
 //
 
@@ -775,7 +839,7 @@ public:
 
   bool plaq = false, ploop = false, mixedPrecision = false;
 
-  std::string ensemble, start;
+  std::string ensemble, start, gaugeIntegrator, fermionIntegrator;
 
   Coordinate lattice, ranks, simd, simdSingle;
 
@@ -903,9 +967,12 @@ public:
     hmc.MD.name = "InterleavedIntegrator";
     hmc.MD.MDsteps = 1;
 
-    // local integrator parameters
-    require(g.at("integrator") == "2MN", "gauge.integrator must be 2MN");
-    require(f.at("integrator") == "2MN", "fermion.integrator must be 2MN");
+    // local integrator parameters (QEX's integrator strings, checked on placeholders)
+    gaugeIntegrator = g.at("integrator");
+    fermionIntegrator = f.at("integrator");
+    Updater placeholder(2, nullptr);
+    IntegratorScheme T(placeholder, 0, {}), V(placeholder, 0, {}), G(placeholder, 1, {}, 3);
+    for (const auto& spec : {gaugeIntegrator, fermionIntegrator}) { qexIntegrator(spec, T, V, G, 1); }
     gaugeSteps = g.at("steps");
     fermionSteps = f.at("steps");
 
@@ -1275,9 +1342,9 @@ void QEXOutput::parameters() {
        << "trajectory length: " << _in.hmc.MD.trajL << '\n';
 
   // integrators
-  _out << "outer (fermion/Hasenbusch) integrator: 2MN\n"
+  _out << "outer (fermion/Hasenbusch) integrator: " << _in.fermionIntegrator << '\n'
        << "outer (fermion/Hasenbusch) steps: " << _in.fermionSteps << '\n'
-       << "inner (gauge) integrator: 2MN\n"
+       << "inner (gauge) integrator: " << _in.gaugeIntegrator << '\n'
        << "inner (gauge) steps per outer (fermion/Hasenbusch) gauge update: " << _in.gaugeSteps << '\n';
 
   // initialization
@@ -1500,11 +1567,11 @@ int main(int argc, char** argv) {
   Fermions.push_back(&regulator); 
   Fermions.push_back(&ratio);
 
-  // integrator setup
+  // integrator setup (QEX's nesting: the gauge level integrates each fermion-level drift)
   ActionLevel<GaugeField> Level1(input.gaugeSteps), Level2(input.fermionSteps);
   auto integrator = [&](auto& md) {
-    md.schemes[0] = omelyan2(md.T, md.V[0], input.gaugeSteps);
-    md.schemes[1] = omelyan2(md.schemes[0], md.V[1], input.fermionSteps);
+    md.schemes[0] = qexIntegrator(input.gaugeIntegrator, md.T, md.V[0], md.G[0], input.gaugeSteps);
+    md.schemes[1] = qexIntegrator(input.fermionIntegrator, md.schemes[0], md.V[1], md.G[1], input.fermionSteps);
     md.evolution.set_branches({&md.schemes[1]});
   };
   Level1.push_back(&GaugeAction); 

@@ -116,6 +116,8 @@ void ImprovedStaggeredFermion<Impl>::ImportGaugeSimple(const GaugeField &_Utripl
   for (int mu = 0; mu < Nd; mu++) {
     U = PeekIndex<LorentzIndex>(_Utriple, mu);
     PokeIndex<LorentzIndex>(UUUmu, U, mu );
+    acceleratorPickCheckerboard(Even, UUUmuEven,UUUmu);
+    acceleratorPickCheckerboard(Odd,  UUUmuOdd, UUUmu);
 
     U = adj( Cshift(U, mu, -3));
     PokeIndex<LorentzIndex>(UUUmu, -U, mu+4 );
@@ -139,10 +141,10 @@ void ImprovedStaggeredFermion<Impl>::ImportGaugeSimple(const DoubledGaugeField &
 template <class Impl>
 void ImprovedStaggeredFermion<Impl>::CopyGaugeCheckerboards(void)
 {
-  pickCheckerboard(Even, UmuEven,  Umu);
-  pickCheckerboard(Odd,  UmuOdd ,  Umu);
-  pickCheckerboard(Even, UUUmuEven,UUUmu);
-  pickCheckerboard(Odd,  UUUmuOdd, UUUmu);
+  acceleratorPickCheckerboard(Even, UmuEven,  Umu);
+  acceleratorPickCheckerboard(Odd,  UmuOdd ,  Umu);
+  acceleratorPickCheckerboard(Even, UUUmuEven,UUUmu);
+  acceleratorPickCheckerboard(Odd,  UUUmuOdd, UUUmu);
 }
 
 template <class Impl>
@@ -161,8 +163,8 @@ void ImprovedStaggeredFermion<Impl>::ImportGauge(
     // Note: due to how we've implemented the Dirichlet boundary conditions 
     // (applying the Dirichlet mask to the input links, then using them to construct
     // the sparse matrix representation of the "improved" staggered operator), the 
-    // depth of the zeroed-out region is one for the one-link ("fat") term and three
-    // for the three-link ("thin"/"Naik") term
+    // depth of the zeroed-out region is one for the one-hop ("fat") term and three
+    // for the three-hop ("thin"/"Naik") term
     this->validateDirichletBlock(GaugeGrid(), Block);
     this->applyDirichletMasks(_Uthin, Block);
     this->applyDirichletMasks(_Ufat, Block);
